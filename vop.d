@@ -1,0 +1,186 @@
+// V Operator
+import std.stdio;
+import std.net.curl;
+import std.conv;
+import std.json;
+import std.string;
+import core.stdc.stdlib;
+import std.algorithm;
+
+struct Model {
+	string name;
+	string model;
+	this(JSONValue json) {
+		this.name = json["name"].str;
+		this.model = json["model"].str;
+	}
+}
+
+struct Models {
+	Model[] models;
+	this(JSONValue json) {
+		foreach(model; json["models"].array) models ~= Model(model);
+	}
+}
+
+struct Chunk {
+	string model;
+	string createdAt;
+	string thinking;
+	string response;
+	bool done;
+	this(JSONValue json) {
+		this.model = json["model"].str;
+		this.createdAt = json["created_at"].str;
+		// Only thinking models send this field
+		if (auto thinking = "thinking" in json) this.thinking = thinking.str;
+		this.response = json["response"].str;
+		this.done = json["done"].boolean;
+	}
+}
+
+struct FinalStats {
+	string doneReason;
+	long[] context;
+    long   totalDuration;
+    long   loadDuration;
+    long   promptEvalCount;
+    long   promptEvalCachedCount;
+    long   promptEvalDuration;
+    long   evalCount;
+    long   evalDuration;
+    this(JSONValue json) {
+    	this.doneReason = json["done_reason"].str;
+    	this.context = cast(long[])json["context"].array;
+    	this.totalDuration = json["total_duration"].integer;
+    	this.loadDuration = json["load_duration"].integer;
+    	this.promptEvalCount = json["prompt_eval_count"].integer;
+    	this.promptEvalCachedCount = json["prompt_eval_cached_count"].integer;
+    	this.promptEvalDuration = json["prompt_eval_duration"].integer;
+    	this.evalCount = json["eval_count"].integer;
+    	this.evalDuration = json["eval_duration"].integer;
+    }
+}
+
+string selectedModel;
+
+Models getModels() {
+	string body = get("http://localhost:11434/api/tags").to!string;
+	return Models(parseJSON(body));
+}
+
+void writePrompt() {
+	write("> ");
+	stdout.flush;
+}
+
+void writeModels(Models models) {
+	foreach(model; models.models) {
+		write(model.model.strip("\""), "  ");
+		stdout.flush;
+	}
+	writeln;
+}
+
+void selectModel(string model) {
+	selectedModel = model;
+	writeln("Selected model: ", model);
+}
+
+enum dimColor = "\x1b[2m";
+enum resetColor = "\x1b[0m";
+
+// `thinking` tracks whether thinking output is in progress
+// the color switches when the stream switches between thinking and response.
+void handleLine(string line, ref bool thinking) {
+	JSONValue json = parseJSON(line);
+	// Ollama reports failures as {"error": "..."} instead of a chunk
+	if (auto err = "error" in json) throw new Exception("Ollama error: " ~ err.str);
+	Chunk chunk = Chunk(json);
+	if (chunk.thinking.length) {
+		if (!thinking) {
+			write(dimColor);
+			thinking = true;
+		}
+		write(chunk.thinking);
+	}
+	if (chunk.response.length) {
+		if (thinking) {
+			write(resetColor, "\n");
+			thinking = false;
+		}
+		write(chunk.response);
+	}
+	stdout.flush;
+}
+
+void getResponse(string request) {
+	HTTP http = HTTP("http://localhost:11434/api/generate");
+	http.method = HTTP.Method.post;
+	http.addRequestHeader("User-Agent", "v-op/1.0");
+	http.addRequestHeader("Accept", "application/json");
+
+	JSONValue body = ["model": selectedModel, "prompt": request];
+	http.setPostData(body.toString, "application/json");
+
+    string buffer;
+    bool thinking = false;
+    scope(exit) if (thinking) {  // resets color in case the stream/connection fails
+        write(resetColor);
+        stdout.flush;
+    }
+    http.onReceive = (ubyte[] data) {
+        buffer ~= cast(string) data;
+        while(true) {
+        	long idx = buffer.indexOf('\n');
+        	if (idx < 0) break;
+        	string line = buffer[0 .. idx];
+        	buffer = buffer[idx + 1 .. $];
+        	if (line.length) handleLine(line, thinking);
+        }
+        return data.length;   // bytes consumed
+    };
+
+    http.perform();
+    if  (buffer.length) handleLine(buffer, thinking);
+    writeln;
+}
+
+void execCommand(string command, string tail, string[] p) {
+	switch (command) {
+		case "/exit": exit(0); break;
+		case "/models": writeModels(getModels); break;
+		case "/model": selectModel(tail.strip); break;
+		default: writeln("Unknown command: ", command);
+	}
+}
+
+void addUserText(string text) {
+	getResponse(text);
+}
+
+int main(string[] args) {
+	string s;
+	writeln("vop v.0.0.1");
+	writePrompt;
+	while ((s = readln().strip) !is null) {
+		if (s.length == 0) {
+			writePrompt;
+			continue;
+		}
+		try {
+			if (s[0] == '/') {
+				string[] p = s.split(" ");
+				string command = p[0];
+				string tail = s[command.length .. $];
+				execCommand(command, tail, p);
+			} else {
+				addUserText(s);
+			}
+		} catch (Exception e) {
+			writeln(e.msg);
+		}
+		writePrompt;
+	}
+	return 0;
+}
