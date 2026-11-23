@@ -51,7 +51,7 @@ struct FinalStats {
     long   evalDuration;
     this(JSONValue json) {
     	this.doneReason = json["done_reason"].str;
-    	this.context = cast(long[])json["context"].array;
+    	this.context = json["context"].array.map!(v => v.integer).array;
     	this.totalDuration = json["total_duration"].integer;
     	this.loadDuration = json["load_duration"].integer;
     	this.promptEvalCount = json["prompt_eval_count"].integer;
