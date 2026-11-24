@@ -6,6 +6,7 @@ import std.json;
 import std.string;
 import core.stdc.stdlib;
 import std.algorithm;
+import std.array;
 
 struct Model {
 	string name;
@@ -62,10 +63,34 @@ struct FinalStats {
     }
 }
 
+struct Message {
+	string role;
+	string content;
+	string thinking;
+	JSONValue toJSON() const {
+		return JSONValue(["role": role, "content": content]);
+	}
+}
+
+struct ChatChunk {
+	string content;
+	string thinking;
+	bool done;
+	this(JSONValue json) {
+		if (auto message = "message" in json) {
+			this.content = (*message)["content"].str;
+			if (auto thinking = "thinking" in *message) this.thinking = thinking.str;
+		}
+		this.done = json["done"].boolean;
+	}
+}
+
+enum providerUrl = "http://localhost:11434";
+
 string selectedModel;
 
 Models getModels() {
-	string body = get("http://localhost:11434/api/tags").to!string;
+	string body = get(providerUrl ~ "/api/tags").to!string;
 	return Models(parseJSON(body));
 }
 
@@ -115,7 +140,7 @@ void handleLine(string line, ref bool thinking) {
 }
 
 void getResponse(string request) {
-	HTTP http = HTTP("http://localhost:11434/api/generate");
+	HTTP http = HTTP(providerUrl ~ "/api/generate");
 	http.method = HTTP.Method.post;
 	http.addRequestHeader("User-Agent", "v-op/1.0");
 	http.addRequestHeader("Accept", "application/json");
