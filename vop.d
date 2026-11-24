@@ -88,6 +88,13 @@ struct ChatChunk {
 enum providerUrl = "http://localhost:11434";
 
 string selectedModel;
+string systemPrompt;
+Message[] history;
+
+Message[] buildMessages(Message[] turns) {
+	if (!systemPrompt.length) return turns;
+	return Message("system", systemPrompt) ~ turns;
+}
 
 Models getModels() {
 	string body = get(providerUrl ~ "/api/tags").to!string;
