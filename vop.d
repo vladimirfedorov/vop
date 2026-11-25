@@ -122,60 +122,106 @@ void selectModel(string model) {
 enum dimColor = "\x1b[2m";
 enum resetColor = "\x1b[0m";
 
-// `thinking` tracks whether thinking output is in progress
+// `inThinking` tracks whether thinking output is in progress
 // the color switches when the stream switches between thinking and response.
-void handleLine(string line, ref bool thinking) {
-	JSONValue json = parseJSON(line);
-	// Ollama reports failures as {"error": "..."} instead of a chunk
-	if (auto err = "error" in json) throw new Exception("Ollama error: " ~ err.str);
-	Chunk chunk = Chunk(json);
-	if (chunk.thinking.length) {
-		if (!thinking) {
-			write(dimColor);
-			thinking = true;
+struct StreamPrinter {
+	bool inThinking;
+
+	void print(string thinking, string text) {
+		if (thinking.length) {
+			if (!inThinking) {
+				write(dimColor);
+				inThinking = true;
+			}
+			write(thinking);
 		}
-		write(chunk.thinking);
-	}
-	if (chunk.response.length) {
-		if (thinking) {
-			write(resetColor, "\n");
-			thinking = false;
+		if (text.length) {
+			if (inThinking) {
+				write(resetColor, "\n");
+				inThinking = false;
+			}
+			write(text);
 		}
-		write(chunk.response);
+		stdout.flush;
 	}
-	stdout.flush;
+
+	void finish() {
+		if (inThinking) {
+			write(resetColor);
+			inThinking = false;
+		}
+		stdout.flush;
+	}
 }
 
-void getResponse(string request) {
-	HTTP http = HTTP(providerUrl ~ "/api/generate");
+void streamPost(string url, JSONValue body, void delegate(JSONValue) onJson) {
+	HTTP http = HTTP(url);
 	http.method = HTTP.Method.post;
 	http.addRequestHeader("User-Agent", "v-op/1.0");
 	http.addRequestHeader("Accept", "application/json");
-
-	JSONValue body = ["model": selectedModel, "prompt": request];
 	http.setPostData(body.toString, "application/json");
 
-    string buffer;
-    bool thinking = false;
-    scope(exit) if (thinking) {  // resets color in case the stream/connection fails
-        write(resetColor);
-        stdout.flush;
-    }
-    http.onReceive = (ubyte[] data) {
-        buffer ~= cast(string) data;
-        while(true) {
-        	long idx = buffer.indexOf('\n');
-        	if (idx < 0) break;
-        	string line = buffer[0 .. idx];
-        	buffer = buffer[idx + 1 .. $];
-        	if (line.length) handleLine(line, thinking);
-        }
-        return data.length;   // bytes consumed
-    };
+	void handleLine(string line) {
+		JSONValue json = parseJSON(line);
+		// Ollama reports failures as {"error": "..."} instead of a chunk
+		if (auto err = "error" in json) throw new Exception("Ollama error: " ~ err.str);
+		onJson(json);
+	}
 
-    http.perform();
-    if  (buffer.length) handleLine(buffer, thinking);
-    writeln;
+	string buffer;
+	Exception failure;
+	http.onReceive = delegate size_t(ubyte[] data) {
+		// libcurl calls this from C, so exceptions must not propagate out of it
+		try {
+			buffer ~= cast(string) data;
+			while (true) {
+				long idx = buffer.indexOf('\n');
+				if (idx < 0) break;
+				string line = buffer[0 .. idx];
+				buffer = buffer[idx + 1 .. $];
+				if (line.length) handleLine(line);
+			}
+		} catch (Exception e) {
+			failure = e;
+			return 0;   // aborts the transfer
+		}
+		return data.length;   // bytes consumed
+	};
+
+	try http.perform();
+	catch (CurlException e) {
+		if (failure is null) throw e;
+	}
+	if (failure !is null) throw failure;
+	if (buffer.length) handleLine(buffer);
+}
+
+void generate(string prompt) {
+	JSONValue body = ["model": selectedModel, "prompt": prompt];
+	StreamPrinter printer;
+	scope(exit) printer.finish();   // resets color in case the stream/connection fails
+	streamPost(providerUrl ~ "/api/generate", body, (JSONValue json) {
+		Chunk chunk = Chunk(json);
+		printer.print(chunk.thinking, chunk.response);
+	});
+	writeln;
+}
+
+Message chat(Message[] messages) {
+	JSONValue body;
+	body["model"] = selectedModel;
+	body["messages"] = messages.map!(m => m.toJSON).array;
+	Message reply = Message("assistant");
+	StreamPrinter printer;
+	scope(exit) printer.finish();
+	streamPost(providerUrl ~ "/api/chat", body, (JSONValue json) {
+		ChatChunk chunk = ChatChunk(json);
+		reply.content ~= chunk.content;
+		reply.thinking ~= chunk.thinking;
+		printer.print(chunk.thinking, chunk.content);
+	});
+	writeln;
+	return reply;
 }
 
 void execCommand(string command, string tail, string[] p) {
@@ -188,7 +234,13 @@ void execCommand(string command, string tail, string[] p) {
 }
 
 void addUserText(string text) {
-	getResponse(text);
+	if (!selectedModel.length) {
+		writeln("No model selected. Use /models and /model <name>.");
+		return;
+	}
+	Message[] pending = history ~ Message("user", text);
+	Message reply = chat(buildMessages(pending));
+	history = pending ~ reply;
 }
 
 int main(string[] args) {
