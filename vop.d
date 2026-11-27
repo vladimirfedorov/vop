@@ -261,7 +261,7 @@ void generateCommand(string prompt) {
 		writeln("Usage: /generate <prompt>");
 		return;
 	}
-	if (checkModel) generate(prompt);
+	if (checkModel) generate(attachFiles(prompt));
 }
 
 enum helpText = 
@@ -273,7 +273,9 @@ enum helpText =
 /history            Show the conversation
 /clear              Start a new conversation
 /generate <prompt>  One-shot prompt, not added to the conversation
-/exit               Quit`;
+/exit               Quit
+
+@<file>             Attach a file to a message or /generate prompt`;
 
 void execCommand(string command, string tail, string[] p) {
 	switch (command) {
