@@ -224,20 +224,58 @@ Message chat(Message[] messages) {
 	return reply;
 }
 
+bool checkModel() {
+	if (selectedModel.length) return true;
+	writeln("No model selected. Use /models and /model <name>.");
+	return false;
+}
+
+void setSystemPrompt(string text) {
+	if (!text.length) {
+		writeln("System prompt: ", systemPrompt.length ? systemPrompt : "(none)");
+	} else if (text == "clear") {
+		systemPrompt = null;
+		writeln("System prompt cleared.");
+	} else {
+		systemPrompt = text;
+		writeln("System prompt set.");
+	}
+}
+
+void clearHistory() {
+	history = null;
+	writeln("Conversation cleared.");
+}
+
+void writeHistory() {
+	Message[] messages = buildMessages(history);
+	if (!messages.length) writeln("(empty)");
+	foreach (message; messages) writeln(message.role, ": ", message.content);
+}
+
+void generateCommand(string prompt) {
+	if (!prompt.length) {
+		writeln("Usage: /generate <prompt>");
+		return;
+	}
+	if (checkModel) generate(prompt);
+}
+
 void execCommand(string command, string tail, string[] p) {
 	switch (command) {
 		case "/exit": exit(0); break;
 		case "/models": writeModels(getModels); break;
 		case "/model": selectModel(tail.strip); break;
+		case "/system": setSystemPrompt(tail.strip); break;
+		case "/clear": clearHistory; break;
+		case "/history": writeHistory; break;
+		case "/generate": generateCommand(tail.strip); break;
 		default: writeln("Unknown command: ", command);
 	}
 }
 
 void addUserText(string text) {
-	if (!selectedModel.length) {
-		writeln("No model selected. Use /models and /model <name>.");
-		return;
-	}
+	if (!checkModel) return;
 	Message[] pending = history ~ Message("user", text);
 	Message reply = chat(buildMessages(pending));
 	history = pending ~ reply;
