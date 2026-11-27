@@ -7,6 +7,9 @@ import std.string;
 import core.stdc.stdlib;
 import std.algorithm;
 import std.array;
+import std.file : readText, FileException;
+import std.path : extension;
+import std.utf : UTFException;
 
 struct Model {
 	string name;
@@ -286,9 +289,38 @@ void execCommand(string command, string tail, string[] p) {
 	}
 }
 
+string[] fileReferences(string text) {
+	string[] paths;
+	foreach (word; text.split) {
+		if (!word.startsWith("@")) continue;
+		// Drop sentence punctuation, as in "Explain @a.ext."
+		string path = word[1 .. $].stripRight(".,;:!?)");
+		if (path.length && !paths.canFind(path)) paths ~= path;
+	}
+	return paths;
+}
+
+string fileBlock(string path) {
+	string contents = readText(path);
+	if (contents.length && !contents.endsWith("\n")) contents ~= "\n";
+	string lang = path.extension.stripLeft(".");
+	return "File: " ~ path ~ "\n```" ~ lang ~ "\n" ~ contents ~ "```";
+}
+
+string attachFiles(string text) {
+	string[] blocks;
+	foreach (path; fileReferences(text)) {
+		try blocks ~= fileBlock(path);
+		catch (FileException e) writeln("Warning: ", e.msg);
+		catch (UTFException) writeln("Warning: ", path, " is not a UTF-8 text file");
+	}
+	if (!blocks.length) return text;
+	return text ~ "\n\n" ~ blocks.join("\n\n");
+}
+
 void addUserText(string text) {
 	if (!checkModel) return;
-	Message[] pending = history ~ Message("user", text);
+	Message[] pending = history ~ Message("user", attachFiles(text));
 	Message reply = chat(buildMessages(pending));
 	history = pending ~ reply;
 }
