@@ -282,7 +282,7 @@ void execCommand(string command, string tail, string[] p) {
 		case "/clear": clearHistory; break;
 		case "/history": writeHistory; break;
 		case "/generate": generateCommand(tail.strip); break;
-		default: writeln("Unknown command: ", command);
+		default: writeln("Unknown command: ", command, " (type /help for a list)");
 	}
 }
 
