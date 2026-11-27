@@ -261,8 +261,20 @@ void generateCommand(string prompt) {
 	if (checkModel) generate(prompt);
 }
 
+enum helpText = 
+`/help               Show this help
+/models             List available models
+/model <name>       Select a model
+/system [text]      Show or set the system prompt
+/system clear       Remove the system prompt
+/history            Show the conversation
+/clear              Start a new conversation
+/generate <prompt>  One-shot prompt, not added to the conversation
+/exit               Quit`;
+
 void execCommand(string command, string tail, string[] p) {
 	switch (command) {
+		case "/help": writeln(helpText); break;
 		case "/exit": exit(0); break;
 		case "/models": writeModels(getModels); break;
 		case "/model": selectModel(tail.strip); break;
