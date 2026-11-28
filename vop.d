@@ -66,29 +66,83 @@ struct FinalStats {
     }
 }
 
+struct ToolCall {
+	string id;
+	string name;
+	JSONValue arguments;
+	this(JSONValue json) {
+		if (auto id = "id" in json) this.id = id.str;
+		this.name = json["function"]["name"].str;
+		this.arguments = json["function"]["arguments"];
+	}
+	JSONValue toJSON() {
+		JSONValue fn = ["name": name];
+		fn["arguments"] = arguments;
+		JSONValue json = ["function": fn];
+		if (id.length) json["id"] = id;
+		return json;
+	}
+}
+
 struct Message {
 	string role;
 	string content;
 	string thinking;
-	JSONValue toJSON() const {
-		return JSONValue(["role": role, "content": content]);
+	ToolCall[] toolCalls;
+	string toolName;
+	string toolCallId;
+	JSONValue toJSON() {
+		JSONValue json = ["role": role, "content": content];
+		if (thinking.length) json["thinking"] = thinking;
+		if (toolCalls.length) json["tool_calls"] = toolCalls.map!(c => c.toJSON).array;
+		if (toolName.length) json["tool_name"] = toolName;
+		if (toolCallId.length) json["tool_call_id"] = toolCallId;
+		return json;
 	}
 }
 
 struct ChatChunk {
 	string content;
 	string thinking;
+	ToolCall[] toolCalls;
 	bool done;
 	this(JSONValue json) {
 		if (auto message = "message" in json) {
 			this.content = (*message)["content"].str;
 			if (auto thinking = "thinking" in *message) this.thinking = thinking.str;
+			if (auto calls = "tool_calls" in *message) this.toolCalls = calls.array.map!(c => ToolCall(c)).array;
 		}
 		this.done = json["done"].boolean;
 	}
 }
 
 enum providerUrl = "http://localhost:11434";
+
+enum toolsJson = `[
+	{"type": "function", "function": {
+		"name": "run_shell",
+		"description": "Run a shell command in the current directory and return its combined stdout and stderr",
+		"parameters": {"type": "object", "required": ["command"], "properties": {
+			"command": {"type": "string", "description": "The command to run"}}}}},
+	{"type": "function", "function": {
+		"name": "read_file",
+		"description": "Read a text file",
+		"parameters": {"type": "object", "required": ["path"], "properties": {
+			"path": {"type": "string", "description": "Path to the file"}}}}},
+	{"type": "function", "function": {
+		"name": "write_file",
+		"description": "Create or overwrite a file with the given content",
+		"parameters": {"type": "object", "required": ["path", "content"], "properties": {
+			"path": {"type": "string", "description": "Path to the file"},
+			"content": {"type": "string", "description": "The full new content of the file"}}}}},
+	{"type": "function", "function": {
+		"name": "edit_file",
+		"description": "Replace an exact piece of text in a file. old_string must appear exactly once; include surrounding lines to make it unique.",
+		"parameters": {"type": "object", "required": ["path", "old_string", "new_string"], "properties": {
+			"path": {"type": "string", "description": "Path to the file"},
+			"old_string": {"type": "string", "description": "The exact text to replace"},
+			"new_string": {"type": "string", "description": "The replacement text"}}}}}
+]`;
 
 string selectedModel;
 string systemPrompt;
@@ -214,6 +268,7 @@ Message chat(Message[] messages) {
 	JSONValue body;
 	body["model"] = selectedModel;
 	body["messages"] = messages.map!(m => m.toJSON).array;
+	body["tools"] = parseJSON(toolsJson);
 	Message reply = Message("assistant");
 	StreamPrinter printer;
 	scope(exit) printer.finish();
@@ -221,6 +276,7 @@ Message chat(Message[] messages) {
 		ChatChunk chunk = ChatChunk(json);
 		reply.content ~= chunk.content;
 		reply.thinking ~= chunk.thinking;
+		reply.toolCalls ~= chunk.toolCalls;
 		printer.print(chunk.thinking, chunk.content);
 	});
 	writeln;
@@ -324,6 +380,7 @@ void addUserText(string text) {
 	if (!checkModel) return;
 	Message[] pending = history ~ Message("user", attachFiles(text));
 	Message reply = chat(buildMessages(pending));
+	foreach (call; reply.toolCalls) writeln("Tool call: ", call.name, " ", call.arguments.toString);
 	history = pending ~ reply;
 }
 
