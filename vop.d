@@ -8,6 +8,7 @@ import core.stdc.stdlib;
 import std.algorithm;
 import std.array;
 import std.file : readText, FileException;
+static import std.file;
 import std.path : extension;
 import std.utf : UTFException;
 import std.process : spawnShell, pipe, wait, kill;
@@ -408,10 +409,37 @@ string stringArg(JSONValue args, string key) {
 	return value.str;
 }
 
+string readFile(string path) {
+	string text = readText(path);
+	if (text.length <= maxToolOutput) return text;
+	return sanitize(text[0 .. maxToolOutput]) ~ "\n[truncated]";
+}
+
+string writeFile(string path, string content) {
+	std.file.write(path, content);
+	return "Wrote " ~ content.length.to!string ~ " bytes to " ~ path;
+}
+
+string editFile(string path, string oldString, string newString) {
+	if (!oldString.length) throw new Exception("old_string must not be empty");
+	string text = readText(path);
+	size_t matches = text.count(oldString);
+	if (matches == 0) throw new Exception("old_string not found in " ~ path);
+	if (matches > 1) throw new Exception("old_string found " ~ matches.to!string ~ " times in " ~ path
+		~ ", include more surrounding lines to make it unique");
+	std.file.write(path, text.replace(oldString, newString));
+	return "Edited " ~ path;
+}
+
 string runTool(ToolCall call) {
+	JSONValue args = call.arguments;
 	try {
 		switch (call.name) {
-			case "run_shell": return runShell(stringArg(call.arguments, "command"));
+			case "run_shell": return runShell(stringArg(args, "command"));
+			case "read_file": return readFile(stringArg(args, "path"));
+			case "write_file": return writeFile(stringArg(args, "path"), stringArg(args, "content"));
+			case "edit_file":
+				return editFile(stringArg(args, "path"), stringArg(args, "old_string"), stringArg(args, "new_string"));
 			default: return "Error: unknown tool " ~ call.name;
 		}
 	} catch (Exception e) {
