@@ -312,7 +312,11 @@ void clearHistory() {
 void writeHistory() {
 	Message[] messages = buildMessages(history);
 	if (!messages.length) writeln("(empty)");
-	foreach (message; messages) writeln(message.role, ": ", message.content);
+	foreach (message; messages) {
+		string role = message.toolName.length ? "tool (" ~ message.toolName ~ ")" : message.role;
+		if (message.content.length || !message.toolCalls.length) writeln(role, ": ", message.content);
+		foreach (call; message.toolCalls) writeln(role, ": → ", call.name, " ", call.arguments.toString);
+	}
 }
 
 void generateCommand(string prompt) {
