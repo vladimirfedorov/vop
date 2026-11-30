@@ -10,6 +10,8 @@ import std.array;
 import std.file : readText, FileException;
 import std.path : extension;
 import std.utf : UTFException;
+import std.process : spawnShell, pipe, wait, kill;
+import std.encoding : sanitize;
 
 struct Model {
 	string name;
@@ -376,12 +378,86 @@ string attachFiles(string text) {
 	return text ~ "\n\n" ~ blocks.join("\n\n");
 }
 
+enum maxToolOutput = 20_000;
+
+string runShell(string command) {
+	auto output = pipe();
+	// The command must not read from the terminal, which vop is reading prompts from
+	auto pid = spawnShell(command, File("/dev/null"), output.writeEnd, output.writeEnd);
+	ubyte[] bytes;
+	bool truncated;
+	foreach (chunk; output.readEnd.byChunk(4096)) {
+		bytes ~= chunk;
+		if (bytes.length > maxToolOutput) {
+			truncated = true;
+			kill(pid);
+			break;
+		}
+	}
+	int status = wait(pid);
+	// Shell output may be binary or cut mid-character, and JSON needs valid UTF-8
+	string result = sanitize(cast(string) bytes[0 .. min($, maxToolOutput)]);
+	if (truncated) result ~= "\n[truncated]";
+	else if (status != 0) result ~= "\n(exit code " ~ status.to!string ~ ")";
+	return result;
+}
+
+string stringArg(JSONValue args, string key) {
+	auto value = key in args;
+	if (value is null || value.type != JSONType.string) throw new Exception("missing string argument: " ~ key);
+	return value.str;
+}
+
+string runTool(ToolCall call) {
+	try {
+		switch (call.name) {
+			case "run_shell": return runShell(stringArg(call.arguments, "command"));
+			default: return "Error: unknown tool " ~ call.name;
+		}
+	} catch (Exception e) {
+		return "Error: " ~ e.msg;
+	}
+}
+
+void describeCall(ToolCall call) {
+	string arg(string key) {
+		try return stringArg(call.arguments, key);
+		catch (Exception) return "(missing " ~ key ~ ")";
+	}
+	switch (call.name) {
+		case "run_shell": writeln("Run: ", arg("command")); break;
+		case "read_file": writeln("Read: ", arg("path")); break;
+		case "write_file": writeln("Write: ", arg("path"), "\n", arg("content")); break;
+		case "edit_file":
+			writeln("Edit: ", arg("path"), "\nReplace:\n", arg("old_string"), "\nWith:\n", arg("new_string"));
+			break;
+		default: writeln(call.name, " ", call.arguments.toString);
+	}
+}
+
+bool approve(ToolCall call) {
+	describeCall(call);
+	write("Allow? [y/N] ");
+	stdout.flush;
+	string answer = readln();
+	return answer !is null && ["y", "yes"].canFind(answer.strip.toLower);
+}
+
 void addUserText(string text) {
 	if (!checkModel) return;
 	Message[] pending = history ~ Message("user", attachFiles(text));
-	Message reply = chat(buildMessages(pending));
-	foreach (call; reply.toolCalls) writeln("Tool call: ", call.name, " ", call.arguments.toString);
-	history = pending ~ reply;
+	while (true) {
+		Message reply = chat(buildMessages(pending));
+		pending ~= reply;
+		if (!reply.toolCalls.length) break;
+		foreach (call; reply.toolCalls) {
+			string result = approve(call) ? runTool(call) : "The user declined this tool call.";
+			pending ~= Message("tool", result, toolName: call.name, toolCallId: call.id);
+		}
+		// At EOF every call is declined, and the model could keep retrying forever
+		if (stdin.eof) break;
+	}
+	history = pending;
 }
 
 int main(string[] args) {
