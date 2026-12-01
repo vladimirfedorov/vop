@@ -129,9 +129,11 @@ enum toolsJson = `[
 			"command": {"type": "string", "description": "The command to run"}}}}},
 	{"type": "function", "function": {
 		"name": "read_file",
-		"description": "Read a text file. For an overview, use describe_file first.",
+		"description": "Read a text file, or only lines start_line to end_line of it. For an overview, use describe_file first.",
 		"parameters": {"type": "object", "required": ["path"], "properties": {
-			"path": {"type": "string", "description": "Path to the file"}}}}},
+			"path": {"type": "string", "description": "Path to the file"},
+			"start_line": {"type": "integer", "description": "First line to read, counted from 1. Use the line numbers from describe_file."},
+			"end_line": {"type": "integer", "description": "Last line to read, inclusive"}}}}},
 	{"type": "function", "function": {
 		"name": "describe_file",
 		"description": "Get an overview of a file: its size and its top-level lines (declarations) with line numbers and a one-line description of each. Use it before read_file to understand a file without reading it whole.",
@@ -417,13 +419,33 @@ string stringArg(JSONValue args, string key) {
 	return value.str;
 }
 
+long intArg(JSONValue args, string key, long fallback) {
+	auto value = key in args;
+	if (value is null || value.type == JSONType.null_) return fallback;
+	if (value.type == JSONType.integer) return value.integer;
+	// Small models sometimes send numbers as strings
+	if (value.type == JSONType.string) {
+		try return value.str.strip.to!long;
+		catch (ConvException) {}
+	}
+	throw new Exception("argument " ~ key ~ " must be an integer");
+}
+
 string truncateOutput(string text, size_t limit = maxToolOutput) {
 	if (text.length <= limit) return text;
 	return sanitize(text[0 .. limit]) ~ "\n[truncated]";
 }
 
-string readFile(string path) {
-	return truncateOutput(readText(path));
+string readFile(string path, long start = 1, long end = long.max) {
+	string text = readText(path);
+	if (start <= 1 && end == long.max) return truncateOutput(text);
+	string[] lines = text.splitLines(KeepTerminator.yes);
+	long total = lines.length;
+	long first = max(start, 1);
+	long last = min(end, total);
+	if (first > last) throw new Exception("no lines in that range, " ~ path ~ " has " ~ total.to!string ~ " lines");
+	return truncateOutput("Lines " ~ first.to!string ~ "-" ~ last.to!string ~ " of " ~ total.to!string ~ ":\n"
+		~ lines[first - 1 .. last].join);
 }
 
 struct OutlineEntry {
@@ -503,7 +525,8 @@ string runTool(ToolCall call) {
 	try {
 		switch (call.name) {
 			case "run_shell": return runShell(stringArg(args, "command"));
-			case "read_file": return readFile(stringArg(args, "path"));
+			case "read_file":
+				return readFile(stringArg(args, "path"), intArg(args, "start_line", 1), intArg(args, "end_line", long.max));
 			case "describe_file": return describeFile(stringArg(args, "path"));
 			case "write_file": return writeFile(stringArg(args, "path"), stringArg(args, "content"));
 			case "edit_file":
@@ -520,9 +543,17 @@ void describeCall(ToolCall call) {
 		try return stringArg(call.arguments, key);
 		catch (Exception) return "(missing " ~ key ~ ")";
 	}
+	string range() {
+		try {
+			long start = intArg(call.arguments, "start_line", 1);
+			long end = intArg(call.arguments, "end_line", long.max);
+			if (start <= 1 && end == long.max) return "";
+			return " (lines " ~ start.to!string ~ "-" ~ (end == long.max ? "end" : end.to!string) ~ ")";
+		} catch (Exception) return " (invalid line range)";
+	}
 	switch (call.name) {
 		case "run_shell": writeln("Run: ", arg("command")); break;
-		case "read_file": writeln("Read: ", arg("path")); break;
+		case "read_file": writeln("Read: ", arg("path"), range); break;
 		case "describe_file": writeln("Describe: ", arg("path")); break;
 		case "write_file": writeln("Write: ", arg("path"), "\n", arg("content")); break;
 		case "edit_file":
