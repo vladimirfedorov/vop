@@ -129,7 +129,12 @@ enum toolsJson = `[
 			"command": {"type": "string", "description": "The command to run"}}}}},
 	{"type": "function", "function": {
 		"name": "read_file",
-		"description": "Read a text file",
+		"description": "Read a text file. For an overview, use describe_file first.",
+		"parameters": {"type": "object", "required": ["path"], "properties": {
+			"path": {"type": "string", "description": "Path to the file"}}}}},
+	{"type": "function", "function": {
+		"name": "describe_file",
+		"description": "Get an overview of a file: its size and its top-level lines (declarations) with line numbers and a one-line description of each. Use it before read_file to understand a file without reading it whole.",
 		"parameters": {"type": "object", "required": ["path"], "properties": {
 			"path": {"type": "string", "description": "Path to the file"}}}}},
 	{"type": "function", "function": {
@@ -417,6 +422,24 @@ string readFile(string path) {
 	return sanitize(text[0 .. maxToolOutput]) ~ "\n[truncated]";
 }
 
+string[] outline(string text) {
+	string[] entries;
+	foreach (i, line; text.splitLines) {
+		if (!line.length || line[0] == ' ' || line[0] == '\t') continue;
+		if (line.strip.all!(c => "})];,`".canFind(c))) continue;
+		entries ~= (i + 1).to!string ~ ": " ~ line.stripRight;
+	}
+	return entries;
+}
+
+string describeFile(string path) {
+	string text = readText(path);
+	string result = path ~ ": " ~ text.splitLines.length.to!string ~ " lines, "
+		~ text.length.to!string ~ " bytes\n" ~ outline(text).join("\n");
+	if (result.length <= maxToolOutput) return result;
+	return sanitize(result[0 .. maxToolOutput]) ~ "\n[truncated]";
+}
+
 string writeFile(string path, string content) {
 	std.file.write(path, content);
 	return "Wrote " ~ content.length.to!string ~ " bytes to " ~ path;
@@ -439,6 +462,7 @@ string runTool(ToolCall call) {
 		switch (call.name) {
 			case "run_shell": return runShell(stringArg(args, "command"));
 			case "read_file": return readFile(stringArg(args, "path"));
+			case "describe_file": return describeFile(stringArg(args, "path"));
 			case "write_file": return writeFile(stringArg(args, "path"), stringArg(args, "content"));
 			case "edit_file":
 				return editFile(stringArg(args, "path"), stringArg(args, "old_string"), stringArg(args, "new_string"));
@@ -457,6 +481,7 @@ void describeCall(ToolCall call) {
 	switch (call.name) {
 		case "run_shell": writeln("Run: ", arg("command")); break;
 		case "read_file": writeln("Read: ", arg("path")); break;
+		case "describe_file": writeln("Describe: ", arg("path")); break;
 		case "write_file": writeln("Write: ", arg("path"), "\n", arg("content")); break;
 		case "edit_file":
 			writeln("Edit: ", arg("path"), "\nReplace:\n", arg("old_string"), "\nWith:\n", arg("new_string"));
