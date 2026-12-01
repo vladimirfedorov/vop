@@ -387,6 +387,7 @@ string attachFiles(string text) {
 }
 
 enum maxToolOutput = 20_000;
+enum maxDescribeInput = 64_000;
 
 string runShell(string command) {
 	auto output = pipe();
@@ -416,28 +417,69 @@ string stringArg(JSONValue args, string key) {
 	return value.str;
 }
 
-string readFile(string path) {
-	string text = readText(path);
-	if (text.length <= maxToolOutput) return text;
-	return sanitize(text[0 .. maxToolOutput]) ~ "\n[truncated]";
+string truncateOutput(string text, size_t limit = maxToolOutput) {
+	if (text.length <= limit) return text;
+	return sanitize(text[0 .. limit]) ~ "\n[truncated]";
 }
 
-string[] outline(string text) {
-	string[] entries;
+string readFile(string path) {
+	return truncateOutput(readText(path));
+}
+
+struct OutlineEntry {
+	long line;
+	string text;
+	string description;
+	string toString() const {
+		string entry = line.to!string ~ ": " ~ text;
+		return description.length ? entry ~ "  -- " ~ description : entry;
+	}
+}
+
+OutlineEntry[] outline(string text) {
+	OutlineEntry[] entries;
 	foreach (i, line; text.splitLines) {
 		if (!line.length || line[0] == ' ' || line[0] == '\t') continue;
 		if (line.strip.all!(c => "})];,`".canFind(c))) continue;
-		entries ~= (i + 1).to!string ~ ": " ~ line.stripRight;
+		entries ~= OutlineEntry(i + 1, line.stripRight);
 	}
 	return entries;
 }
 
+enum descriptionsSchema = `{"type": "object", "required": ["descriptions"], "properties": {
+	"descriptions": {"type": "array", "items": {"type": "object", "required": ["line", "description"], "properties": {
+		"line": {"type": "integer"},
+		"description": {"type": "string"}}}}}}`;
+
+void addDescriptions(string path, OutlineEntry[] entries) {
+	if (!entries.length) return;
+	string prompt = "Below are a file and a list of its top-level lines with their line numbers. "
+		~ "For each listed line that declares something, write a short one-line description of what it does, "
+		~ "without repeating its name, e.g. \"fetches the installed models from the server\". "
+		~ "Skip imports, comments, and lines that are not declarations.\n\n"
+		~ truncateOutput(fileBlock(path), maxDescribeInput) ~ "\n\nLines:\n" ~ entries.map!(e => e.toString).join("\n");
+	JSONValue body = ["model": selectedModel, "prompt": prompt];
+	body["format"] = parseJSON(descriptionsSchema);
+	// Thinking made this call take minutes, and models without thinking accept false too
+	body["think"] = false;
+	string response;
+	streamPost(providerUrl ~ "/api/generate", body, (JSONValue json) {
+		response ~= Chunk(json).response;
+	});
+	string[long] descriptions;
+	foreach (item; parseJSON(response)["descriptions"].array)
+		descriptions[item["line"].integer] = item["description"].str;
+	foreach (ref entry; entries)
+		if (auto description = entry.line in descriptions) entry.description = *description;
+}
+
 string describeFile(string path) {
 	string text = readText(path);
-	string result = path ~ ": " ~ text.splitLines.length.to!string ~ " lines, "
-		~ text.length.to!string ~ " bytes\n" ~ outline(text).join("\n");
-	if (result.length <= maxToolOutput) return result;
-	return sanitize(result[0 .. maxToolOutput]) ~ "\n[truncated]";
+	OutlineEntry[] entries = outline(text);
+	string result = path ~ ": " ~ text.splitLines.length.to!string ~ " lines, " ~ text.length.to!string ~ " bytes\n";
+	try addDescriptions(path, entries);
+	catch (Exception e) result ~= "(descriptions unavailable: " ~ e.msg ~ ")\n";
+	return truncateOutput(result ~ entries.map!(e => e.toString).join("\n"));
 }
 
 string writeFile(string path, string content) {
