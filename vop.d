@@ -11,13 +11,14 @@ import std.file : readText, FileException;
 static import std.file;
 import std.path : extension;
 import std.utf : UTFException;
-import std.process : spawnShell, pipe, wait, kill;
+import std.process : spawnShell, pipe, wait, Pid, Config;
 import std.encoding : sanitize;
 import core.stdc.signal : signal, SIGINT;
 import core.sys.posix.poll : poll, pollfd, POLLIN;
 import core.sys.posix.termios;
-import core.sys.posix.unistd : isatty, read, _exit;
+import core.sys.posix.unistd : isatty, read, _exit, setpgid;
 static import core.sys.posix.unistd;
+static import core.sys.posix.signal;
 import std.range : walkLength;
 
 struct Model {
@@ -260,6 +261,12 @@ void streamPost(string url, JSONValue body, void delegate(JSONValue) onJson) {
 		}
 		return data.length;   // bytes consumed
 	};
+	// libcurl also calls this about once a second while it waits for the model
+	http.onProgress = delegate int(size_t dlTotal, size_t dlNow, size_t ulTotal, size_t ulNow) {
+		if (!escapePressed) return 0;
+		failure = new Interrupted;
+		return 1;   // aborts the transfer
+	};
 
 	try http.perform();
 	catch (CurlException e) {
@@ -335,7 +342,11 @@ void generateCommand(string prompt) {
 		writeln("Usage: /generate <prompt>");
 		return;
 	}
-	if (checkModel) generate(attachFiles(prompt));
+	if (!checkModel) return;
+	enterKeyMode;
+	scope(exit) leaveKeyMode;
+	try generate(attachFiles(prompt));
+	catch (Interrupted e) writeln("\n", e.msg);
 }
 
 enum helpText = 
@@ -397,17 +408,47 @@ string attachFiles(string text) {
 enum maxToolOutput = 20_000;
 enum maxDescribeInput = 64_000;
 
+__gshared int shellGroup;
+
+void killShellGroup() nothrow @nogc {
+	core.sys.posix.signal.kill(-shellGroup, core.sys.posix.signal.SIGKILL);
+}
+
+void waitForOutput(int fd) {
+	pollfd[2] fds = [pollfd(fd, POLLIN), pollfd(0, POLLIN)];
+	uint count = interactive ? 2 : 1;
+	while (true) {
+		if (poll(fds.ptr, count, -1) < 0) return;
+		if (fds[0].revents) return;
+		if (fds[1].revents & POLLIN) checkEscape;
+		else count = 1;
+	}
+}
+
 string runShell(string command) {
 	auto output = pipe();
+	// A process group of its own lets Esc stop everything the command started, not only the shell
+	Config config = { preExecFunction: () @trusted @nogc nothrow => setpgid(0, 0) == 0 };
 	// The command must not read from the terminal, which vop is reading prompts from
-	auto pid = spawnShell(command, File("/dev/null"), output.writeEnd, output.writeEnd);
+	Pid pid = spawnShell(command, File("/dev/null"), output.writeEnd, output.writeEnd, null, config);
+	shellGroup = pid.osHandle;
+	scope(exit) shellGroup = 0;
+	scope(failure) {
+		killShellGroup;
+		wait(pid);
+	}
+	int fd = output.readEnd.fileno;
+	ubyte[4096] chunk;
 	ubyte[] bytes;
 	bool truncated;
-	foreach (chunk; output.readEnd.byChunk(4096)) {
-		bytes ~= chunk;
+	while (true) {
+		waitForOutput(fd);
+		auto count = read(fd, chunk.ptr, chunk.length);
+		if (count <= 0) break;
+		bytes ~= chunk[0 .. count];
 		if (bytes.length > maxToolOutput) {
 			truncated = true;
-			kill(pid);
+			killShellGroup;
 			break;
 		}
 	}
@@ -583,6 +624,7 @@ __gshared termios savedTerminal;
 extern(C) void restoreTerminalAndExit(int) nothrow @nogc {
 	tcsetattr(0, TCSANOW, &savedTerminal);
 	core.sys.posix.unistd.write(1, bracketedPasteOff.ptr, bracketedPasteOff.length);
+	if (shellGroup) killShellGroup;
 	_exit(130);
 }
 
@@ -647,10 +689,7 @@ Approval askApproval() {
 			case '\n', '\r': writeln("yes to all"); return Approval.all;
 			case '\x1b':
 				// A special key sends more bytes right after ESC, the Esc key alone sends none
-				if (!keyWaiting(50)) {
-					writeln;
-					throw new Interrupted;
-				}
+				if (!keyWaiting(50)) throw new Interrupted;
 				escapePressed;
 				break;
 			default: break;
@@ -697,7 +736,7 @@ void addUserText(string text) {
 			}
 		}
 	} catch (Interrupted e) {
-		writeln(e.msg);
+		writeln("\n", e.msg);
 	}
 	history = pending;
 }
