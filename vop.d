@@ -13,6 +13,10 @@ import std.path : extension;
 import std.utf : UTFException;
 import std.process : spawnShell, pipe, wait, kill;
 import std.encoding : sanitize;
+import core.stdc.signal : signal, SIGINT;
+import core.sys.posix.poll : poll, pollfd, POLLIN;
+import core.sys.posix.termios;
+import core.sys.posix.unistd : isatty, read, _exit;
 
 struct Model {
 	string name;
@@ -500,6 +504,7 @@ string describeFile(string path) {
 	OutlineEntry[] entries = outline(text);
 	string result = path ~ ": " ~ text.splitLines.length.to!string ~ " lines, " ~ text.length.to!string ~ " bytes\n";
 	try addDescriptions(path, entries);
+	catch (Interrupted e) throw e;
 	catch (Exception e) result ~= "(descriptions unavailable: " ~ e.msg ~ ")\n";
 	return truncateOutput(result ~ entries.map!(e => e.toString).join("\n"));
 }
@@ -533,6 +538,8 @@ string runTool(ToolCall call) {
 				return editFile(stringArg(args, "path"), stringArg(args, "old_string"), stringArg(args, "new_string"));
 			default: return "Error: unknown tool " ~ call.name;
 		}
+	} catch (Interrupted e) {
+		throw e;
 	} catch (Exception e) {
 		return "Error: " ~ e.msg;
 	}
@@ -563,27 +570,129 @@ void describeCall(ToolCall call) {
 	}
 }
 
-bool approve(ToolCall call) {
-	describeCall(call);
-	write("Allow? [y/N] ");
+class Interrupted : Exception {
+	this() { super("Interrupted."); }
+}
+
+__gshared bool interactive;
+__gshared termios savedTerminal;
+
+// Ctrl+C would otherwise leave the terminal without echo while keys are read without Enter
+extern(C) void restoreTerminalAndExit(int) nothrow @nogc {
+	tcsetattr(0, TCSANOW, &savedTerminal);
+	_exit(130);
+}
+
+void enterKeyMode() {
+	if (!interactive) return;
+	termios mode = savedTerminal;
+	mode.c_lflag &= ~(ICANON | ECHO);
+	mode.c_cc[VMIN] = 1;
+	mode.c_cc[VTIME] = 0;
+	tcsetattr(0, TCSANOW, &mode);
+}
+
+void leaveKeyMode() {
+	if (interactive) tcsetattr(0, TCSANOW, &savedTerminal);
+}
+
+bool keyWaiting(int timeoutMs) {
+	pollfd input = pollfd(0, POLLIN);
+	return poll(&input, 1, timeoutMs) > 0;
+}
+
+bool escapePressed() {
+	if (!interactive) return false;
+	bool pressed;
+	ubyte[64] keys;
+	while (keyWaiting(0)) {
+		auto count = read(0, keys.ptr, keys.length);
+		if (count <= 0) break;
+		// Arrows and other special keys send ESC with more bytes in the same read
+		foreach (i; 0 .. count)
+			if (keys[i] == 0x1b && (i + 1 == count || keys[i + 1] == 0x1b)) pressed = true;
+	}
+	return pressed;
+}
+
+void checkEscape() {
+	if (escapePressed) throw new Interrupted;
+}
+
+enum Approval { once, decline, all }
+
+Approval askApproval() {
+	write("Allow? y: yes, n: no, Enter: yes to all, Esc: stop ");
 	stdout.flush;
-	string answer = readln();
-	return answer !is null && ["y", "yes"].canFind(answer.strip.toLower);
+	if (!interactive) {
+		string answer = readln();
+		if (answer is null) throw new Interrupted;
+		switch (answer.strip.toLower) {
+			case "y", "yes": return Approval.once;
+			case "": return Approval.all;
+			default: return Approval.decline;
+		}
+	}
+	while (true) {
+		char key;
+		if (read(0, &key, 1) != 1) throw new Interrupted;
+		switch (key) {
+			case 'y', 'Y': writeln("yes"); return Approval.once;
+			case 'n', 'N': writeln("no"); return Approval.decline;
+			case '\n', '\r': writeln("yes to all"); return Approval.all;
+			case '\x1b':
+				// A special key sends more bytes right after ESC, the Esc key alone sends none
+				if (!keyWaiting(50)) {
+					writeln;
+					throw new Interrupted;
+				}
+				escapePressed;
+				break;
+			default: break;
+		}
+	}
+}
+
+string handleCall(ToolCall call, ref bool approveAll) {
+	// Also drops keys typed while the model was answering, so they cannot answer the prompt
+	checkEscape;
+	describeCall(call);
+	if (approveAll) return runTool(call);
+	final switch (askApproval) {
+		case Approval.once: return runTool(call);
+		case Approval.decline: return "The user declined this tool call.";
+		case Approval.all:
+			approveAll = true;
+			return runTool(call);
+	}
 }
 
 void addUserText(string text) {
 	if (!checkModel) return;
 	Message[] pending = history ~ Message("user", attachFiles(text));
-	while (true) {
-		Message reply = chat(buildMessages(pending));
-		pending ~= reply;
-		if (!reply.toolCalls.length) break;
-		foreach (call; reply.toolCalls) {
-			string result = approve(call) ? runTool(call) : "The user declined this tool call.";
-			pending ~= Message("tool", result, toolName: call.name, toolCallId: call.id);
+	enterKeyMode;
+	scope(exit) leaveKeyMode;
+	bool approveAll;
+	try {
+		while (true) {
+			checkEscape;
+			Message reply = chat(buildMessages(pending));
+			pending ~= reply;
+			if (!reply.toolCalls.length) break;
+			foreach (i, call; reply.toolCalls) {
+				string result;
+				try result = handleCall(call, approveAll);
+				catch (Interrupted e) {
+					foreach (stopped; reply.toolCalls[i .. $])
+						pending ~= Message("tool", "The user stopped the turn before this tool call finished.",
+							toolName: stopped.name, toolCallId: stopped.id);
+					throw e;
+				}
+				pending ~= Message("tool", result, toolName: call.name, toolCallId: call.id);
+			}
 		}
-		// At EOF every call is declined, and the model could keep retrying forever
-		if (stdin.eof) break;
+	} catch (Interrupted e) {
+		writeln(e.msg);
 	}
 	history = pending;
 }
@@ -591,6 +700,11 @@ void addUserText(string text) {
 int main(string[] args) {
 	string s;
 	writeln("vop v.0.0.1");
+	interactive = isatty(0) == 1;
+	if (interactive) {
+		tcgetattr(0, &savedTerminal);
+		signal(SIGINT, &restoreTerminalAndExit);
+	}
 	writePrompt;
 	while ((s = readln().strip) !is null) {
 		if (s.length == 0) {
