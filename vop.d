@@ -17,6 +17,8 @@ import core.stdc.signal : signal, SIGINT;
 import core.sys.posix.poll : poll, pollfd, POLLIN;
 import core.sys.posix.termios;
 import core.sys.posix.unistd : isatty, read, _exit;
+static import core.sys.posix.unistd;
+import std.range : walkLength;
 
 struct Model {
 	string name;
@@ -580,6 +582,7 @@ __gshared termios savedTerminal;
 // Ctrl+C would otherwise leave the terminal without echo while keys are read without Enter
 extern(C) void restoreTerminalAndExit(int) nothrow @nogc {
 	tcsetattr(0, TCSANOW, &savedTerminal);
+	core.sys.posix.unistd.write(1, bracketedPasteOff.ptr, bracketedPasteOff.length);
 	_exit(130);
 }
 
@@ -587,6 +590,8 @@ void enterKeyMode() {
 	if (!interactive) return;
 	termios mode = savedTerminal;
 	mode.c_lflag &= ~(ICANON | ECHO);
+	// Keeps the \r of pasted \r\n line ends from turning into a second newline
+	mode.c_iflag &= ~ICRNL;
 	mode.c_cc[VMIN] = 1;
 	mode.c_cc[VTIME] = 0;
 	tcsetattr(0, TCSANOW, &mode);
@@ -697,6 +702,116 @@ void addUserText(string text) {
 	history = pending;
 }
 
+// Bracketed paste makes the terminal wrap pasted text in ESC[200~ and ESC[201~, so its newlines do not submit it
+enum bracketedPasteOn = "\x1b[?2004h";
+enum bracketedPasteOff = "\x1b[?2004l";
+
+struct KeyReader {
+	ubyte[4096] buffer;
+	size_t start, end;
+
+	bool waiting(int timeoutMs) {
+		return start < end || keyWaiting(timeoutMs);
+	}
+
+	bool next(ref ubyte key) {
+		if (start == end) {
+			auto count = read(0, buffer.ptr, buffer.length);
+			if (count <= 0) return false;
+			start = 0;
+			end = count;
+		}
+		key = buffer[start++];
+		return true;
+	}
+}
+
+string escapeSequence(ref KeyReader keys) {
+	ubyte key;
+	// The Esc key alone sends nothing after ESC
+	if (!keys.waiting(50) || !keys.next(key)) return "";
+	string sequence = "" ~ cast(char) key;
+	if (key != '[' && key != 'O') return sequence;
+	while (keys.next(key)) {
+		sequence ~= cast(char) key;
+		if (key >= 0x40 && key <= 0x7e) break;
+	}
+	return sequence;
+}
+
+string readPaste(ref KeyReader keys) {
+	enum pasteEnd = "\x1b[201~";
+	char[] text;
+	ubyte key;
+	while (!text.endsWith(pasteEnd) && keys.next(key)) text ~= cast(char) key;
+	if (text.endsWith(pasteEnd)) text = text[0 .. $ - pasteEnd.length];
+	return text.idup.replace("\r\n", "\n").replace("\r", "\n").stripRight("\n");
+}
+
+struct Piece {
+	string text;
+	string shown;
+}
+
+string readInput() {
+	if (!interactive) return readln();
+	enterKeyMode;
+	scope(exit) leaveKeyMode;
+	write(bracketedPasteOn);
+	scope(exit) write(bracketedPasteOff);
+	stdout.flush;
+	KeyReader keys;
+	Piece[] pieces;
+	void add(Piece piece) {
+		pieces ~= piece;
+		write(piece.shown);
+	}
+	void removeLast() {
+		write("\b \b".replicate(pieces[$ - 1].shown.walkLength));
+		pieces = pieces[0 .. $ - 1];
+	}
+	while (true) {
+		stdout.flush;
+		ubyte key;
+		if (!keys.next(key)) return null;
+		switch (key) {
+			case '\r', '\n':
+				writeln;
+				string text = sanitize(pieces.map!(p => p.text).join);
+				return text.length ? text : "";
+			case 0x7f, '\b':
+				if (pieces.length) removeLast;
+				break;
+			case 0x15:
+				while (pieces.length) removeLast;
+				break;
+			case 0x04:
+				if (!pieces.length) {
+					writeln;
+					return null;
+				}
+				break;
+			case 0x1b:
+				if (escapeSequence(keys) != "[200~") break;
+				string paste = readPaste(keys);
+				if (paste.canFind('\n'))
+					add(Piece(paste, "[pasted " ~ (paste.count('\n') + 1).to!string ~ " lines]"));
+				else
+					foreach (dchar c; paste) add(Piece(c.to!string, c.to!string));
+				break;
+			default:
+				if (key < 0x20) break;
+				char[] bytes = [cast(char) key];
+				size_t more = key >= 0xf0 ? 3 : key >= 0xe0 ? 2 : key >= 0xc0 ? 1 : 0;
+				foreach (n; 0 .. more) {
+					ubyte next;
+					if (keys.next(next)) bytes ~= cast(char) next;
+				}
+				add(Piece(bytes.idup, bytes.idup));
+		}
+	}
+}
+
 int main(string[] args) {
 	string s;
 	writeln("vop v.0.0.1");
@@ -706,7 +821,8 @@ int main(string[] args) {
 		signal(SIGINT, &restoreTerminalAndExit);
 	}
 	writePrompt;
-	while ((s = readln().strip) !is null) {
+	while ((s = readInput()) !is null) {
+		s = s.strip;
 		if (s.length == 0) {
 			writePrompt;
 			continue;
